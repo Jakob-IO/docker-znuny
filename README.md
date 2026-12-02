@@ -49,7 +49,6 @@ under Actions, or push a trivial commit now and then. Private repositories are n
 ```bash
 cd examples
 cp Config.pm.example Config.pm
-# edit examples/docker-compose.yml: replace ghcr.io/OWNER/REPO:6.5 with your image
 docker compose up -d
 ```
 

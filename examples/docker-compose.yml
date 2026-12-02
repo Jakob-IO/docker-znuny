@@ -5,7 +5,8 @@
 # First boot: complete the web installer at http://localhost:8080/otrs/installer.pl
 # (or import an existing DB and skip the installer).
 #
-# Replace OWNER/REPO with your GitHub repository (lowercase).
+# The image is built by the GitHub Actions workflow and pushed to GHCR. If the
+# package is private, run `docker login ghcr.io` first (or make it public).
 
 services:
   db:
@@ -29,7 +30,7 @@ services:
       retries: 10
 
   znuny:
-    image: ghcr.io/OWNER/REPO:6.5
+    image: ghcr.io/jakob-io/docker-znuny:6.5
     depends_on:
       db:
         condition: service_healthy
