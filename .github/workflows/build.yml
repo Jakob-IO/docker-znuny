@@ -1,0 +1,167 @@
+name: Build Znuny 6.5 LTS image
+
+# Detects new Znuny 6.5.x releases (tags rel-6_5_N in znuny/Znuny) and builds
+# + pushes an image to GHCR when no image for that version exists yet.
+
+on:
+  schedule:
+    - cron: "15 6 * * *"   # daily: look for a new 6.5.x release
+    - cron: "45 3 * * 0"   # weekly (Sunday): rebuild latest 6.5.x for Debian security updates
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - container/**
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Znuny version to build (empty = newest 6.5.x)"
+        required: false
+        default: ""
+      force:
+        description: "Build even if the image tag already exists"
+        type: boolean
+        default: false
+
+env:
+  SERIES: "6.5"
+  IMAGE: ghcr.io/${{ github.repository }}
+
+concurrency:
+  group: build-znuny
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - name: Find newest 6.5.x release and decide whether to build
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+
+          SERIES_TAG="rel-${SERIES//./_}"   # rel-6_5
+
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            # Newest tag rel-6_5_N -> 6.5.N (numeric sort, so 6.5.9 < 6.5.27)
+            VERSION="$(gh api --paginate "repos/znuny/Znuny/git/matching-refs/tags/${SERIES_TAG}_" \
+                --jq '.[].ref' \
+              | sed 's|refs/tags/rel-||; s|_|.|g' \
+              | grep -E "^${SERIES//./\\.}\.[0-9]+$" \
+              | sort -V | tail -n 1)"
+          fi
+          if [ -z "${VERSION}" ]; then
+            echo "No ${SERIES}.x release found upstream" >&2
+            exit 1
+          fi
+          echo "Newest Znuny ${SERIES}.x: ${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          # Tarball + checksum must be published before we can build.
+          for f in "znuny-${VERSION}.tar.gz" "znuny-${VERSION}.tar.gz.sha256"; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -I "https://download.znuny.org/releases/${f}")"
+            if [ "${code}" != "200" ]; then
+              echo "${f} not available yet (HTTP ${code}) - skipping" >&2
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          # Push to main, weekly schedule and forced runs always build.
+          FORCE=false
+          if [ "${EVENT}" = "push" ] || [ "${INPUT_FORCE:-false}" = "true" ] \
+             || [ "${SCHEDULE:-}" = "45 3 * * 0" ]; then
+            FORCE=true
+          fi
+
+          echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
+          IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          if [ "${FORCE}" != "true" ] && docker manifest inspect "${IMG}:${VERSION}" >/dev/null 2>&1; then
+            echo "Image ${IMG}:${VERSION} already exists - nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.detect.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker tags
+        id: meta
+        run: |
+          IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          # 6.5.27 (pinned), 6.5 (moving), latest (moving)
+          echo "tags=${IMG}:${VERSION},${IMG}:${SERIES},${IMG}:latest" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          build-args: |
+            ZNUNY_VERSION=${{ env.VERSION }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=znuny
+            org.opencontainers.image.description=Znuny ${{ env.SERIES }} LTS on Debian (Apache + mod_perl)
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # One GitHub Release per Znuny version (tag = 6.5.27). Rebuilds keep it as-is.
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} already exists"
+            exit 0
+          fi
+          IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          gh release create "${VERSION}" \
+            --title "Znuny ${VERSION}" \
+            --target "${GITHUB_SHA}" \
+            --latest \
+            --notes "Docker image for Znuny ${VERSION} (LTS ${SERIES}).
+
+          \`docker pull ${IMG}:${VERSION}\`
+
+          Upstream: https://github.com/znuny/Znuny/releases/tag/rel-${VERSION//./_}"

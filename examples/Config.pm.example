@@ -1,0 +1,35 @@
+# --
+# Minimal Kernel/Config.pm for the Znuny Docker image, matching examples/docker-compose.yml.
+# Copy to a host path and bind-mount as /opt/otrs/Kernel/Config.pm
+#
+# Keep the plain "$Self->{Key} = 'value';" form: the web installer rewrites
+# these lines. Settings beyond the database are normally managed in the
+# Znuny admin interface, not here.
+# --
+package Kernel::Config;
+
+use strict;
+use warnings;
+use utf8;
+
+sub Load {
+    my $Self = shift;
+
+    # Database (values match the MariaDB service in docker-compose.yml)
+    $Self->{DatabaseHost} = 'db';
+    $Self->{Database}     = 'znuny';
+    $Self->{DatabaseUser} = 'znuny';
+    $Self->{DatabasePw}   = 'znuny';
+    $Self->{DatabaseDSN}  = "DBI:mysql:database=$Self->{Database};host=$Self->{DatabaseHost};";
+
+    # The image installs Znuny to /opt/otrs
+    $Self->{Home} = '/opt/otrs';
+
+    return 1;
+}
+
+# Required: provides new() and all default settings.
+use Kernel::Config::Defaults;    # import Translatable()
+use parent qw(Kernel::Config::Defaults);
+
+1;
