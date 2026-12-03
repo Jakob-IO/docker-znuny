@@ -1,9 +1,17 @@
-# Znuny 6.5 LTS on Debian (vanilla upstream tarball).
+# Znuny (6.5 LTS and 7.x) on Debian, built from the vanilla upstream tarball.
 #
 # Build:
 #   docker build --build-arg ZNUNY_VERSION=6.5.27 -t znuny:6.5.27 .
+#   docker build --build-arg ZNUNY_VERSION=7.5.1  -t znuny:7.5.1 .
 #
-# Volume design: /opt/otrs stays inside the image. Only Kernel/Config.pm,
+# Layout follows the upstream default of each series:
+#   6.x: /opt/otrs,   user otrs,   URL /otrs/,   scripts bin/otrs.*.pl
+#   7.x: /opt/znuny,  user znuny,  URL /znuny/,  scripts bin/znuny.*.pl
+# These values are written to /etc/znuny-image.env at build time and used by
+# the entrypoint and the helper scripts (znuny-console, znuny-setpermissions,
+# znuny-healthcheck), so everything else is series-agnostic.
+#
+# Volume design: the application stays inside the image. Only Kernel/Config.pm,
 # optional Custom/ code and article storage are mounted at runtime, so an image
 # update is a real code update.
 
@@ -11,7 +19,6 @@ FROM debian:trixie-slim
 
 ARG ZNUNY_VERSION
 ENV ZNUNY_VERSION=${ZNUNY_VERSION}
-ENV OTRS_ROOT=/opt/otrs
 ENV LANG=C.UTF-8
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -57,13 +64,22 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libspreadsheet-xlsx-perl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -d ${OTRS_ROOT} -c 'Znuny user' -s /bin/bash -G www-data otrs
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Series-specific layout (see header). Everything below sources this file.
+RUN set -eu; \
+    test -n "${ZNUNY_VERSION}"; \
+    major="${ZNUNY_VERSION%%.*}"; \
+    if [ "${major}" -ge 7 ]; then name=znuny; else name=otrs; fi; \
+    printf 'ZNUNY_ROOT=/opt/%s\nZNUNY_USER=%s\nZNUNY_CMD=%s\nZNUNY_URL=%s\n' \
+        "${name}" "${name}" "${name}" "${name}" > /etc/znuny-image.env; \
+    . /etc/znuny-image.env; \
+    useradd -d "${ZNUNY_ROOT}" -c 'Znuny user' -s /bin/bash -G www-data "${ZNUNY_USER}"
 
 # Official tarball + checksum from download.znuny.org.
 # Keep the upstream filename so sha256sum -c matches the published .sha256 file.
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -eu; \
-    test -n "${ZNUNY_VERSION}"; \
+    . /etc/znuny-image.env; \
     cd /tmp; \
     curl -fsSL "https://download.znuny.org/releases/znuny-${ZNUNY_VERSION}.tar.gz" \
       -o "znuny-${ZNUNY_VERSION}.tar.gz"; \
@@ -71,24 +87,32 @@ RUN set -eu; \
       -o "znuny-${ZNUNY_VERSION}.tar.gz.sha256"; \
     sha256sum -c "znuny-${ZNUNY_VERSION}.tar.gz.sha256"; \
     tar -xzf "znuny-${ZNUNY_VERSION}.tar.gz" -C /opt; \
-    mv "/opt/znuny-${ZNUNY_VERSION}" ${OTRS_ROOT}; \
+    mv "/opt/znuny-${ZNUNY_VERSION}" "${ZNUNY_ROOT}"; \
     rm -f "znuny-${ZNUNY_VERSION}.tar.gz" "znuny-${ZNUNY_VERSION}.tar.gz.sha256"
 
+COPY container/znuny-console container/znuny-setpermissions container/znuny-healthcheck container/znuny-dbcheck /usr/local/bin/
+RUN chmod 755 /usr/local/bin/znuny-console /usr/local/bin/znuny-setpermissions \
+        /usr/local/bin/znuny-healthcheck /usr/local/bin/znuny-dbcheck
+
 # Placeholder config; bind-mount a real Kernel/Config.pm at runtime.
-RUN cp ${OTRS_ROOT}/Kernel/Config.pm.dist ${OTRS_ROOT}/Kernel/Config.pm
+RUN . /etc/znuny-image.env \
+    && cp "${ZNUNY_ROOT}/Kernel/Config.pm.dist" "${ZNUNY_ROOT}/Kernel/Config.pm"
 
 # Fail the build if a required Perl module is missing or core modules do not compile.
-RUN ${OTRS_ROOT}/bin/otrs.CheckModules.pl | tee /tmp/checkmodules.out \
-    && ! grep -E 'Not installed!.*required' /tmp/checkmodules.out \
+RUN . /etc/znuny-image.env \
+    && cd "${ZNUNY_ROOT}" \
+    && "bin/${ZNUNY_CMD}.CheckModules.pl" | tee /tmp/checkmodules.out \
+    && ! { grep 'Not installed!' /tmp/checkmodules.out | grep -v '(optional' | grep -q .; } \
     && rm /tmp/checkmodules.out \
-    && cd ${OTRS_ROOT} && perl -I. -I Kernel/cpan-lib -cw Kernel/System/Queue.pm \
+    && perl -I. -I Kernel/cpan-lib -cw Kernel/System/Queue.pm \
     && perl -I. -I Kernel/cpan-lib -cw Kernel/System/TemplateGenerator.pm \
-    && perl -I. -I Kernel/cpan-lib -cw bin/otrs.Console.pl
+    && perl -I. -I Kernel/cpan-lib -cw "bin/${ZNUNY_CMD}.Console.pl"
 
 # Apache: mod_perl needs the prefork MPM; Znuny ships its own include config.
-RUN a2dismod -q mpm_event \
+RUN . /etc/znuny-image.env \
+    && a2dismod -q mpm_event \
     && a2enmod -q mpm_prefork headers \
-    && ln -s ${OTRS_ROOT}/scripts/apache2-httpd.include.conf /etc/apache2/conf-enabled/zzz_znuny.conf \
+    && ln -s "${ZNUNY_ROOT}/scripts/apache2-httpd.include.conf" /etc/apache2/conf-enabled/zzz_znuny.conf \
     && echo 'ServerName localhost' > /etc/apache2/conf-enabled/servername.conf \
     && rm -f /etc/apache2/sites-enabled/000-default.conf \
     && ln -sf /dev/stdout /var/log/apache2/access.log \
@@ -98,10 +122,7 @@ RUN a2dismod -q mpm_event \
 # Kernel::System::Auth::HTTPBasicAuth / SSO setups.
 RUN printf 'SetEnvIf X-Forwarded-User "(.*)" REMOTE_USER=$1\n' > /etc/apache2/conf-enabled/auth-forward.conf
 
-# Wrapper so the entrypoint does not need to know the SetPermissions options.
-RUN printf '#!/bin/sh\nexec %s/bin/otrs.SetPermissions.pl --otrs-user=otrs --web-group=www-data "$@"\n' "${OTRS_ROOT}" > /usr/local/bin/znuny-setpermissions \
-    && chmod 755 /usr/local/bin/znuny-setpermissions \
-    && /usr/local/bin/znuny-setpermissions
+RUN /usr/local/bin/znuny-setpermissions
 
 COPY container/supervisord.conf /etc/supervisor/conf.d/znuny.conf
 COPY container/entrypoint.sh /entrypoint.sh
@@ -110,6 +131,6 @@ RUN chmod 755 /entrypoint.sh
 EXPOSE 80
 
 HEALTHCHECK --interval=1m --timeout=10s --retries=3 --start-period=2m \
-    CMD curl -f http://localhost/otrs/index.pl || exit 1
+    CMD ["/usr/local/bin/znuny-healthcheck"]
 
 ENTRYPOINT ["/entrypoint.sh"]

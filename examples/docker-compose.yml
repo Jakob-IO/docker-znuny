@@ -1,9 +1,13 @@
-# Minimal Znuny 6.5 LTS + MariaDB stack for local testing.
+# Minimal Znuny + MariaDB stack for local testing (6.5 LTS and 7.x).
 # Usage:
 #   cp Config.pm.example Config.pm   # then adjust credentials if needed
+#   cp .env.example .env             # pick the series, see below
 #   docker compose up -d
-# First boot: complete the web installer at http://localhost:8080/otrs/installer.pl
+# First boot: complete the web installer at
+#   http://localhost:8080/otrs/installer.pl    (6.5)
+#   http://localhost:8080/znuny/installer.pl   (7.x)
 # (or import an existing DB and skip the installer).
+# Restart the znuny container once after the installer has finished.
 #
 # The image is built by the GitHub Actions workflow and pushed to GHCR. If the
 # package is private, run `docker login ghcr.io` first (or make it public).
@@ -30,19 +34,21 @@ services:
       retries: 10
 
   znuny:
-    image: ghcr.io/jakob-io/docker-znuny:6.5
+    # ZNUNY_TAG: 6.5 | 7.0 | 7.1 | 7.2 | 7.3 | 7.5 | or an exact version like 7.3.8
+    image: ghcr.io/jakob-io/docker-znuny:${ZNUNY_TAG:-6.5}
     depends_on:
       db:
         condition: service_healthy
     ports:
       - "8080:80"
     volumes:
+      # ZNUNY_ROOT: /opt/otrs for 6.x, /opt/znuny for 7.x
       # Not read-only: the web installer writes to Config.pm on first boot.
-      - ./Config.pm:/opt/otrs/Kernel/Config.pm
+      - ./Config.pm:${ZNUNY_ROOT:-/opt/otrs}/Kernel/Config.pm
       # Optional local overrides:
-      # - ./Custom:/opt/otrs/Custom
+      # - ./Custom:${ZNUNY_ROOT:-/opt/otrs}/Custom
       # Article storage on filesystem (only if ArticleStorageFS is enabled):
-      # - znuny-article:/opt/otrs/var/article
+      # - znuny-article:${ZNUNY_ROOT:-/opt/otrs}/var/article
     environment:
       # Set to 1 before running interactive migration / installer steps if needed
       ZNUNY_SKIP_REBUILD: "0"

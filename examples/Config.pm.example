@@ -12,6 +12,9 @@ use strict;
 use warnings;
 use utf8;
 
+use Cwd ();
+use File::Basename ();
+
 sub Load {
     my $Self = shift;
 
@@ -22,8 +25,9 @@ sub Load {
     $Self->{DatabasePw}   = 'znuny';
     $Self->{DatabaseDSN}  = "DBI:mysql:database=$Self->{Database};host=$Self->{DatabaseHost};";
 
-    # The image installs Znuny to /opt/otrs
-    $Self->{Home} = '/opt/otrs';
+    # Znuny root: /opt/otrs on 6.x, /opt/znuny on 7.x. Derived from the file
+    # location (<root>/Kernel/Config.pm), so this works for every series.
+    $Self->{Home} = File::Basename::dirname( File::Basename::dirname( Cwd::abs_path(__FILE__) ) );
 
     return 1;
 }

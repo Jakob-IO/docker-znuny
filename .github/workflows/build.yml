@@ -1,12 +1,13 @@
-name: Build Znuny 6.5 LTS image
+name: Build Znuny images
 
-# Detects new Znuny 6.5.x releases (tags rel-6_5_N in znuny/Znuny) and builds
-# + pushes an image to GHCR when no image for that version exists yet.
+# Detects new Znuny releases per series (tags rel-X_Y_N in znuny/Znuny) and
+# builds + pushes an image to GHCR for every series without an image of its
+# newest release. 6.5 is the LTS series and also gets the moving `latest` tag.
 
 on:
   schedule:
-    - cron: "15 6 * * *"   # daily: look for a new 6.5.x release
-    - cron: "45 3 * * 0"   # weekly (Sunday): rebuild latest 6.5.x for Debian security updates
+    - cron: "15 6 * * *"   # daily: look for new releases
+    - cron: "45 3 * * 0"   # weekly (Sunday): rebuild newest releases for Debian security updates
   push:
     branches: [main]
     paths:
@@ -15,8 +16,12 @@ on:
       - .github/workflows/build.yml
   workflow_dispatch:
     inputs:
+      series:
+        description: "Series to build, space separated (e.g. '7.3 7.5'). Empty = all configured series"
+        required: false
+        default: ""
       version:
-        description: "Znuny version to build (empty = newest 6.5.x)"
+        description: "Exact Znuny version to build (e.g. 7.3.4). Overrides 'series'"
         required: false
         default: ""
       force:
@@ -25,7 +30,10 @@ on:
         default: false
 
 env:
-  SERIES: "6.5"
+  # Series built automatically (newest release of each).
+  SERIES: "6.5 7.0 7.1 7.2 7.3 7.5"
+  # This series also gets the moving `latest` tag and the GitHub "latest" release.
+  LATEST_SERIES: "6.5"
   IMAGE: ghcr.io/${{ github.repository }}
 
 concurrency:
@@ -39,13 +47,13 @@ jobs:
       contents: read
       packages: read
     outputs:
-      version: ${{ steps.pick.outputs.version }}
-      build: ${{ steps.pick.outputs.build }}
+      versions: ${{ steps.pick.outputs.versions }}
     steps:
-      - name: Find newest 6.5.x release and decide whether to build
+      - name: Find newest release per series and decide what to build
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_SERIES: ${{ inputs.series }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_FORCE: ${{ inputs.force }}
           EVENT: ${{ github.event_name }}
@@ -53,36 +61,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          SERIES_TAG="rel-${SERIES//./_}"   # rel-6_5
-
-          if [ -n "${INPUT_VERSION:-}" ]; then
-            VERSION="${INPUT_VERSION}"
-          else
-            # Newest tag rel-6_5_N -> 6.5.N (numeric sort, so 6.5.9 < 6.5.27)
-            VERSION="$(gh api --paginate "repos/znuny/Znuny/git/matching-refs/tags/${SERIES_TAG}_" \
-                --jq '.[].ref' \
-              | sed 's|refs/tags/rel-||; s|_|.|g' \
-              | grep -E "^${SERIES//./\\.}\.[0-9]+$" \
-              | sort -V | tail -n 1)"
-          fi
-          if [ -z "${VERSION}" ]; then
-            echo "No ${SERIES}.x release found upstream" >&2
-            exit 1
-          fi
-          echo "Newest Znuny ${SERIES}.x: ${VERSION}"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
-          # Tarball + checksum must be published before we can build.
-          for f in "znuny-${VERSION}.tar.gz" "znuny-${VERSION}.tar.gz.sha256"; do
-            code="$(curl -sS -o /dev/null -w '%{http_code}' -I "https://download.znuny.org/releases/${f}")"
-            if [ "${code}" != "200" ]; then
-              echo "${f} not available yet (HTTP ${code}) - skipping" >&2
-              echo "build=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-
-          # Push to main, weekly schedule and forced runs always build.
+          # Push, weekly schedule and forced runs always build.
           FORCE=false
           if [ "${EVENT}" = "push" ] || [ "${INPUT_FORCE:-false}" = "true" ] \
              || [ "${SCHEDULE:-}" = "45 3 * * 0" ]; then
@@ -91,22 +70,81 @@ jobs:
 
           echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
           IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
-          if [ "${FORCE}" != "true" ] && docker manifest inspect "${IMG}:${VERSION}" >/dev/null 2>&1; then
-            echo "Image ${IMG}:${VERSION} already exists - nothing to do"
-            echo "build=false" >> "$GITHUB_OUTPUT"
+
+          # --- Which versions are candidates? -------------------------------
+          CANDIDATES=()
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            if ! [[ "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid version '${INPUT_VERSION}' (expected X.Y.Z)" >&2
+              exit 1
+            fi
+            CANDIDATES+=("${INPUT_VERSION}")
           else
-            echo "build=true" >> "$GITHUB_OUTPUT"
+            WANTED="${INPUT_SERIES:-${SERIES}}"
+            for s in ${WANTED}; do
+              if ! [[ "${s}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+                echo "Invalid series '${s}' (expected X.Y)" >&2
+                exit 1
+              fi
+              prefix="rel-${s//./_}_"
+              # Newest tag rel-X_Y_N -> X.Y.N (numeric sort, so 6.5.9 < 6.5.27)
+              latest="$(gh api --paginate "repos/znuny/Znuny/git/matching-refs/tags/${prefix}" \
+                  --jq '.[].ref' \
+                | sed 's|refs/tags/rel-||; s|_|.|g' \
+                | grep -E "^${s//./\\.}\.[0-9]+$" \
+                | sort -V | tail -n 1 || true)"
+              if [ -z "${latest}" ]; then
+                echo "Series ${s}: no release tags upstream - skipping" >&2
+                continue
+              fi
+              echo "Series ${s}: newest upstream ${latest}"
+              CANDIDATES+=("${latest}")
+            done
+          fi
+
+          # --- Which candidates need a build? --------------------------------
+          BUILD=()
+          for v in "${CANDIDATES[@]}"; do
+            # Tarball + checksum must be published before we can build.
+            ready=true
+            for f in "znuny-${v}.tar.gz" "znuny-${v}.tar.gz.sha256"; do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' -I "https://download.znuny.org/releases/${f}")"
+              if [ "${code}" != "200" ]; then
+                echo "${f} not available yet (HTTP ${code}) - skipping ${v}" >&2
+                ready=false
+                break
+              fi
+            done
+            [ "${ready}" = "true" ] || continue
+
+            if [ "${FORCE}" != "true" ] && docker manifest inspect "${IMG}:${v}" >/dev/null 2>&1; then
+              echo "Image ${IMG}:${v} already exists - nothing to do"
+            else
+              echo "Will build ${v}"
+              BUILD+=("${v}")
+            fi
+          done
+
+          if [ ${#BUILD[@]} -eq 0 ]; then
+            echo 'versions=[]' >> "$GITHUB_OUTPUT"
+          else
+            printf 'versions=%s\n' "$(printf '%s\n' "${BUILD[@]}" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
           fi
 
   build:
     needs: detect
-    if: needs.detect.outputs.build == 'true'
+    if: needs.detect.outputs.versions != '[]'
     runs-on: ubuntu-latest
+    strategy:
+      # Series are independent - one failing build must not cancel the others.
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.detect.outputs.versions) }}
     permissions:
       contents: write
       packages: write
     env:
-      VERSION: ${{ needs.detect.outputs.version }}
+      VERSION: ${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -123,8 +161,16 @@ jobs:
         id: meta
         run: |
           IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
-          # 6.5.27 (pinned), 6.5 (moving), latest (moving)
-          echo "tags=${IMG}:${VERSION},${IMG}:${SERIES},${IMG}:latest" >> "$GITHUB_OUTPUT"
+          SERIES_OF="${VERSION%.*}"
+          # 6.5.27 (pinned) and 6.5 (moving per series)
+          TAGS="${IMG}:${VERSION},${IMG}:${SERIES_OF}"
+          # latest only for the LTS series
+          if [ "${SERIES_OF}" = "${LATEST_SERIES}" ]; then
+            TAGS="${TAGS},${IMG}:latest"
+          fi
+          echo "series=${SERIES_OF}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "tags: ${TAGS}"
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -137,18 +183,19 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.title=znuny
-            org.opencontainers.image.description=Znuny ${{ env.SERIES }} LTS on Debian (Apache + mod_perl)
+            org.opencontainers.image.description=Znuny ${{ steps.meta.outputs.series }} on Debian (Apache + mod_perl)
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ env.VERSION }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=AGPL-3.0
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=znuny-${{ steps.meta.outputs.series }}
+          cache-to: type=gha,scope=znuny-${{ steps.meta.outputs.series }},mode=max
 
-      # One GitHub Release per Znuny version (tag = 6.5.27). Rebuilds keep it as-is.
+      # One GitHub Release per Znuny version (tag = 7.3.8). Rebuilds keep it as-is.
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          SERIES_OF: ${{ steps.meta.outputs.series }}
         run: |
           set -euo pipefail
           if gh release view "${VERSION}" >/dev/null 2>&1; then
@@ -156,11 +203,15 @@ jobs:
             exit 0
           fi
           IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          LATEST_FLAG=(--latest=false)
+          if [ "${SERIES_OF}" = "${LATEST_SERIES}" ]; then
+            LATEST_FLAG=(--latest)
+          fi
           gh release create "${VERSION}" \
             --title "Znuny ${VERSION}" \
             --target "${GITHUB_SHA}" \
-            --latest \
-            --notes "Docker image for Znuny ${VERSION} (LTS ${SERIES}).
+            "${LATEST_FLAG[@]}" \
+            --notes "Docker image for Znuny ${VERSION}.
 
           \`docker pull ${IMG}:${VERSION}\`
 

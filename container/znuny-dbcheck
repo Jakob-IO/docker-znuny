@@ -1,0 +1,45 @@
+#!/bin/sh
+# Database readiness check that works the same on every Znuny series.
+# (Maint::Database::Check loops forever on an empty database in 7.5, so we
+# talk to the database directly with the credentials from Kernel/Config.pm.
+# Kernel::Config->new() is avoided too: in 7.5 it reads the SysConfig tables
+# from the database and loops on errors while they do not exist.)
+#
+# Exit codes:  0 = reachable and schema present
+#              3 = reachable but empty (fresh database, run the web installer)
+#              2 = not reachable (yet)
+. /etc/znuny-image.env
+cd "${ZNUNY_ROOT}" || exit 1
+if [ "$(id -u)" = "0" ]; then
+    exec runuser -u "${ZNUNY_USER}" -- "$0" "$@"
+fi
+exec perl -I"${ZNUNY_ROOT}" -I"${ZNUNY_ROOT}/Kernel/cpan-lib" - <<'PERL'
+use strict;
+use warnings;
+use DBI;
+use Kernel::Config;
+
+# Only call Config.pm's own Load() on a plain hash. Kernel::Config->new() would
+# also read the (possibly still missing) SysConfig tables from the database.
+my $Config = {};
+Kernel::Config::Load($Config);
+my $DSN = $Config->{DatabaseDSN}
+    // "DBI:mysql:database=$Config->{Database};host=$Config->{DatabaseHost};";
+
+my $DBH = DBI->connect(
+    $DSN,
+    $Config->{DatabaseUser},
+    $Config->{DatabasePw},
+    { PrintError => 0, RaiseError => 0 },
+) or do { print "Database not reachable: " . ( $DBI::errstr // 'unknown error' ) . "\n"; exit 2; };
+
+my ($Count) = $DBH->selectrow_array(
+    q{SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'valid'}
+);
+if ( !$Count ) {
+    print "Database reachable, but empty.\n";
+    exit 3;
+}
+print "Database is up.\n";
+exit 0;
+PERL

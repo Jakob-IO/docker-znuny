@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fix file permissions of the Znuny tree. 6.x uses --otrs-user, 7.x --znuny-user.
+. /etc/znuny-image.env
+exec "${ZNUNY_ROOT}/bin/${ZNUNY_CMD}.SetPermissions.pl" \
+    "--${ZNUNY_CMD}-user=${ZNUNY_USER}" --web-group=www-data "$@"

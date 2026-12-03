@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run a Znuny console command as the Znuny user, independent of the series:
+#   docker exec <container> znuny-console Maint::Cache::Delete
+. /etc/znuny-image.env
+cd "${ZNUNY_ROOT}" || exit 1
+if [ "$(id -u)" = "0" ]; then
+    exec runuser -u "${ZNUNY_USER}" -- "bin/${ZNUNY_CMD}.Console.pl" "$@"
+fi
+exec "bin/${ZNUNY_CMD}.Console.pl" "$@"

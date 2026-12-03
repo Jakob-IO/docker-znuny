@@ -1,0 +1,3 @@
+#!/bin/sh
+. /etc/znuny-image.env
+exec curl -fsS -o /dev/null "http://localhost/${ZNUNY_URL}/index.pl"
