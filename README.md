@@ -64,6 +64,22 @@ adding one builds its newest release.
 4. Optional: set the package visibility to *public* (GHCR packages are private by default):
    repo page → **Packages** → package → **Package settings → Change visibility**.
 
+### Optional: also push to Docker Hub
+
+1. On hub.docker.com create an access token (**Account settings → Personal access tokens**, permission *Read & Write*).
+2. In the GitHub repo under **Settings → Secrets and variables → Actions → Secrets** add:
+   - `DOCKERHUB_USERNAME`: your Docker Hub user name
+   - `DOCKERHUB_TOKEN`: the access token
+3. Only if the images belong to a Docker Hub organization instead of your user: add the repository
+   **variable** `DOCKERHUB_NAMESPACE` (organization name).
+
+Without these secrets only GHCR is used. With them every build is pushed with the same tags to
+`docker.io/<namespace>/<repo>` (same repository name as on GitHub, lowercase).
+The Docker Hub repository is created automatically on the first push.
+
+Existing GHCR images are skipped by the daily check, so after enabling Docker Hub run the
+workflow once manually with **force** (or wait for the Sunday rebuild) to fill Docker Hub.
+
 **Caveat:** GitHub disables scheduled workflows in *public* repositories after
 60 days without repository activity (commits). If the daily check stops, re-enable it
 under Actions, or push a trivial commit now and then. Private repositories are not affected.

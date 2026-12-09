@@ -145,6 +145,12 @@ jobs:
       packages: write
     env:
       VERSION: ${{ matrix.version }}
+      # Docker Hub is optional: it is used only if both secrets are set.
+      # Namespace = repo variable DOCKERHUB_NAMESPACE (e.g. an organization),
+      # otherwise the Docker Hub user name.
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@v4
 
@@ -157,17 +163,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Login to Docker Hub
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Docker tags
         id: meta
         run: |
-          IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
           SERIES_OF="${VERSION%.*}"
-          # 6.5.27 (pinned) and 6.5 (moving per series)
-          TAGS="${IMG}:${VERSION},${IMG}:${SERIES_OF}"
-          # latest only for the LTS series
-          if [ "${SERIES_OF}" = "${LATEST_SERIES}" ]; then
-            TAGS="${TAGS},${IMG}:latest"
+          IMAGES="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          # Same repository name on Docker Hub: <namespace>/<repo>
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            HUB="docker.io/$(echo "${DOCKERHUB_NAMESPACE}/${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
+            IMAGES="${IMAGES} ${HUB}"
+            echo "Docker Hub enabled: ${HUB}"
+          else
+            echo "Docker Hub disabled (secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN not set)"
           fi
+          TAGS=""
+          for IMG in ${IMAGES}; do
+            # 6.5.27 (pinned) and 6.5 (moving per series)
+            TAGS="${TAGS:+${TAGS},}${IMG}:${VERSION},${IMG}:${SERIES_OF}"
+            # latest only for the LTS series
+            if [ "${SERIES_OF}" = "${LATEST_SERIES}" ]; then
+              TAGS="${TAGS},${IMG}:latest"
+            fi
+          done
+          echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
           echo "series=${SERIES_OF}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
           echo "tags: ${TAGS}"
@@ -196,13 +221,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SERIES_OF: ${{ steps.meta.outputs.series }}
+          IMAGES: ${{ steps.meta.outputs.images }}
         run: |
           set -euo pipefail
           if gh release view "${VERSION}" >/dev/null 2>&1; then
             echo "Release ${VERSION} already exists"
             exit 0
           fi
-          IMG="$(echo "${IMAGE}" | tr '[:upper:]' '[:lower:]')"
+          PULLS=""
+          for IMG in ${IMAGES}; do
+            PULLS="${PULLS}docker pull ${IMG}:${VERSION}"$'\n'
+          done
           LATEST_FLAG=(--latest=false)
           if [ "${SERIES_OF}" = "${LATEST_SERIES}" ]; then
             LATEST_FLAG=(--latest)
@@ -213,6 +242,7 @@ jobs:
             "${LATEST_FLAG[@]}" \
             --notes "Docker image for Znuny ${VERSION}.
 
-          \`docker pull ${IMG}:${VERSION}\`
+          \`\`\`
+          ${PULLS}\`\`\`
 
           Upstream: https://github.com/znuny/Znuny/releases/tag/rel-${VERSION//./_}"
